@@ -535,14 +535,19 @@ mod tests {
         ParseOutcome, Reply, Request, RequestTarget, ResponsePlan, parse_head,
     };
 
-    const OK_HEAD: &[u8] = concat!(
-        "HTTP/1.1 200 OK\r\n",
-        "Content-Type: text/plain; charset=utf-8\r\n",
-        "Content-Length: 25\r\n",
-        "Connection: close\r\n",
-        "\r\n",
-    )
-    .as_bytes();
+    /// The `200` header block, whose `Content-Length` names the live liveness body.
+    ///
+    /// The body is `Canary <version> is alive!\r\n`, so its byte count is a
+    /// property of the build version, not a frozen wire size: `3.2.4` yields 25
+    /// bytes while `0.50.10` yields 26. Building the expected header from
+    /// [`liveness_line`] keeps the reply pins correct across a version bump.
+    fn ok_head() -> Vec<u8> {
+        let content_length = liveness_line().len();
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {content_length}\r\nConnection: close\r\n\r\n"
+        )
+        .into_bytes()
+    }
 
     const NOT_FOUND_REPLY: &[u8] = concat!(
         "HTTP/1.1 404 Not Found\r\n",
@@ -796,7 +801,7 @@ mod tests {
     #[test]
     fn ok_get_is_the_head_and_the_liveness_line() {
         let plan = plan();
-        let expected = [OK_HEAD, liveness_line()].concat();
+        let expected = [ok_head().as_slice(), liveness_line()].concat();
         assert_eq!(plan.ok_get(), expected.as_slice());
     }
 
@@ -805,15 +810,15 @@ mod tests {
         let plan = plan();
         let body = body_of(plan.ok_get());
         assert_eq!(body, liveness_line());
-        assert_eq!(body.len(), 25);
+        assert_eq!(body.len(), liveness_line().len());
     }
 
     #[test]
     fn ok_head_carries_the_head_only() {
         let plan = plan();
         let head = plan.ok_head();
-        assert_eq!(head.bytes(), OK_HEAD);
-        assert_eq!(declared_body_len(head.bytes()), 25);
+        assert_eq!(head.bytes(), ok_head().as_slice());
+        assert_eq!(declared_body_len(head.bytes()), liveness_line().len());
     }
 
     #[test]
@@ -852,7 +857,10 @@ mod tests {
         ] {
             assert_eq!(declared_body_len(reply), body_of(reply).len());
         }
-        assert_eq!(declared_body_len(plan.ok_head().bytes()), 25);
+        assert_eq!(
+            declared_body_len(plan.ok_head().bytes()),
+            liveness_line().len()
+        );
     }
 
     #[test]
@@ -867,7 +875,7 @@ mod tests {
         let plan = plan();
         let reply = plan.reply(complete(b"HEAD / HTTP/1.1\r\n\r\n"));
         assert_eq!(reply, Reply::HeadOnly(plan.ok_head()));
-        assert_eq!(reply_bytes(reply), OK_HEAD);
+        assert_eq!(reply_bytes(reply), ok_head().as_slice());
     }
 
     #[test]

@@ -1289,7 +1289,7 @@ mod tests {
         let received = harness.exchange(b"GET / HTTP/1.1\r\n\r\n");
         assert_eq!(received, plan().ok_get());
         assert_eq!(body_of(&received), liveness_line());
-        assert_eq!(body_of(&received).len(), 25);
+        assert_eq!(body_of(&received).len(), liveness_line().len());
         assert_eq!(harness.reactor.served(), 1);
         assert_eq!(harness.reactor.rejected(), 0);
     }

@@ -8,7 +8,7 @@
 [[allow]]
 path = "src/http.rs"
 rule = "underflow"
-line = 890
+snippet = "NOT_FOUND_REPLY.len() - 11"
 reason = "NOT_FOUND_REPLY is a fixed const reply whose declared body is a constant 11 bytes, so its length always exceeds 11"
 
 [[allow]]

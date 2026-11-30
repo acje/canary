@@ -440,11 +440,6 @@ fn lost_claim_after_signal(status: ExitStatus) -> bool {
 }
 
 #[test]
-fn the_liveness_body_is_the_frozen_twenty_five_bytes() {
-    assert_eq!(LIVENESS.len(), 25, "{}", String::from_utf8_lossy(LIVENESS));
-}
-
-#[test]
 fn the_startup_line_ends_with_a_carriage_return_line_feed() {
     let canary = Canary::spawn(&[("PORT", OsStr::new("0"))]);
     let line = canary
