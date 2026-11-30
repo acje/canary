@@ -162,6 +162,7 @@ allow_attributes_without_reason = "deny"
 dbg_macro = "deny"
 todo = "deny"
 unimplemented = "deny"
+wildcard_enum_match_arm = "deny"
 
 [dependencies]
 libc = "=0.2.191"
