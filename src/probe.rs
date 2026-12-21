@@ -227,6 +227,9 @@ mod tests {
     use std::thread;
     use std::time::{Duration, Instant};
 
+    /// The fresh ports the refusal test claims before giving up on the race.
+    const PORT_CLAIM_ATTEMPTS: usize = 5;
+
     fn invocation(arguments: &[&str]) -> Invocation {
         Invocation::parse(arguments.iter().map(|text| OsString::from(*text)))
     }
@@ -382,12 +385,21 @@ mod tests {
 
     #[test]
     fn a_port_nobody_listens_on_is_a_connect_failure() {
-        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        let port = listener.local_addr().unwrap().port();
-        drop(listener);
+        let expected =
+            ProbeOutcome::Unhealthy(ProbeFailure::Connect(io::ErrorKind::ConnectionRefused));
+        let mut last = expected;
+        for _ in 0..PORT_CLAIM_ATTEMPTS {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let port = listener.local_addr().unwrap().port();
+            drop(listener);
+            last = check_listen(Ok(fixed_port(port)));
+            if last == expected {
+                break;
+            }
+        }
         assert_eq!(
-            check_listen(Ok(fixed_port(port))),
-            ProbeOutcome::Unhealthy(ProbeFailure::Connect(io::ErrorKind::ConnectionRefused))
+            last, expected,
+            "no ConnectionRefused outcome in {PORT_CLAIM_ATTEMPTS} claimed ports"
         );
     }
 

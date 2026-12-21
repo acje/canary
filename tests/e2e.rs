@@ -26,6 +26,10 @@ const EXIT_DEADLINE: Duration = Duration::from_secs(2);
 /// process before the child binds.
 const SILENT_ATTEMPTS: usize = 3;
 
+/// The fresh ports a refused-connection test claims before giving up on the
+/// release-to-connect race.
+const PORT_CLAIM_ATTEMPTS: usize = 5;
+
 /// The wait a tick test allows for the first aggregate record after a request.
 ///
 /// The reactor emits at most one tick per second, and its first tick is due as
@@ -605,14 +609,37 @@ fn a_health_check_against_a_silent_listener_fails_with_one_line() {
 
 #[test]
 fn a_health_check_against_a_closed_port_fails_with_one_line() {
-    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("the test claims a loopback port");
-    let port = listener
-        .local_addr()
-        .expect("the claimed port is readable")
-        .port()
-        .to_string();
-    drop(listener);
-    let finished = run_args_to_exit(&[("PORT", OsStr::new(&port))], &["--health-check"]);
+    let mut last = None;
+    for _ in 0..PORT_CLAIM_ATTEMPTS {
+        let listener =
+            TcpListener::bind(("127.0.0.1", 0)).expect("the test claims a loopback port");
+        let port = listener
+            .local_addr()
+            .expect("the claimed port is readable")
+            .port()
+            .to_string();
+        drop(listener);
+        let finished = run_args_to_exit(&[("PORT", OsStr::new(&port))], &["--health-check"]);
+        let refused = finished.status.code() == Some(1)
+            && finished.stdout.is_empty()
+            && finished.stderr.len() == 1
+            && finished.stderr[0].starts_with("canary: health check: ")
+            && finished.stderr[0].contains("cannot connect to the listener");
+        last = Some((finished, refused));
+        if refused {
+            break;
+        }
+    }
+    let Some((finished, refused)) = last else {
+        panic!("the test claimed no loopback port");
+    };
+    assert!(
+        refused,
+        "no refused connection in {PORT_CLAIM_ATTEMPTS} attempts: last status={:?} stdout={:?} stderr={:?}",
+        finished.status.code(),
+        finished.stdout,
+        finished.stderr
+    );
     assert_eq!(finished.status.code(), Some(1), "{:?}", finished.stderr);
     assert!(finished.stdout.is_empty(), "{:?}", finished.stdout);
     assert_eq!(finished.stderr.len(), 1, "{:?}", finished.stderr);
