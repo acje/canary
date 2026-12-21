@@ -983,6 +983,13 @@ mod tests {
                 .unwrap()
         }
 
+        fn turn_into(&mut self, sink: &mut impl Write, now: Instant) -> TurnOutcome {
+            self.reactor.wait(now, TurnWait::Immediate).unwrap();
+            self.reactor
+                .turn(&mut self.store, LogFilter::Info, sink, now)
+                .unwrap()
+        }
+
         fn turn_bounded(&mut self, timeout: Duration) -> TurnOutcome {
             self.reactor.wait_bounded(timeout).unwrap();
             self.reactor
@@ -1593,7 +1600,7 @@ mod tests {
             harness.sink.as_slice(),
             b"level=info kind=tick served=1 rejected=0 dropped=0\r\n"
         );
-        let tick_at = harness.reactor.logs.last_tick().unwrap();
+        let tick_at = harness.now;
         assert_eq!(harness.reactor.next_deadline(harness.now), None);
         harness.advance(TICK_INTERVAL / 2);
         let received = harness.exchange_driven(b"GET / HTTP/1.1\r\n\r\n", |harness| {
@@ -1640,80 +1647,71 @@ mod tests {
             calls: 0,
         };
         let failed_at = harness.now;
-        harness
-            .reactor
-            .wait(failed_at, TurnWait::Immediate)
-            .unwrap();
-        assert_eq!(
-            harness
-                .reactor
-                .turn(&mut harness.store, LogFilter::Info, &mut sink, failed_at)
-                .unwrap(),
-            TurnOutcome::Idle
-        );
+        assert_eq!(harness.turn_into(&mut sink, failed_at), TurnOutcome::Idle);
         assert_eq!(sink.calls, 1);
         assert_eq!(harness.store.len(), 2);
-        assert_eq!(
-            harness.reactor.logs.sink_failure(),
-            Some(ErrorKind::BrokenPipe)
-        );
         assert_eq!(
             harness.reactor.next_deadline(failed_at),
             Some(failed_at + LOG_RETRY)
         );
         harness.advance(LOG_RETRY / 2);
-        harness
-            .reactor
-            .wait(harness.now, TurnWait::Immediate)
-            .unwrap();
-        assert_eq!(
-            harness
-                .reactor
-                .turn(&mut harness.store, LogFilter::Info, &mut sink, harness.now)
-                .unwrap(),
-            TurnOutcome::Idle
-        );
+        assert_eq!(harness.turn_into(&mut sink, harness.now), TurnOutcome::Idle);
         assert_eq!(sink.calls, 1);
         harness.advance(LOG_RETRY / 2);
-        harness
-            .reactor
-            .wait(harness.now, TurnWait::Immediate)
-            .unwrap();
-        assert_eq!(
-            harness
-                .reactor
-                .turn(&mut harness.store, LogFilter::Info, &mut sink, harness.now)
-                .unwrap(),
-            TurnOutcome::Idle
-        );
+        assert_eq!(harness.turn_into(&mut sink, harness.now), TurnOutcome::Idle);
         assert_eq!(sink.calls, 2);
         assert_eq!(harness.store.len(), 2);
-        assert_eq!(harness.reactor.logs.sink_failures(), 2);
+        assert_eq!(
+            harness.reactor.next_deadline(harness.now),
+            Some(harness.now + LOG_RETRY)
+        );
         let mut recovered = Vec::new();
         harness.advance(LOG_RETRY);
-        harness
-            .reactor
-            .wait(harness.now, TurnWait::Immediate)
-            .unwrap();
         assert_eq!(
-            harness
-                .reactor
-                .turn(
-                    &mut harness.store,
-                    LogFilter::Info,
-                    &mut recovered,
-                    harness.now
-                )
-                .unwrap(),
+            harness.turn_into(&mut recovered, harness.now),
             TurnOutcome::Progress
         );
         assert!(harness.store.is_empty());
-        assert!(harness.reactor.logs.sink_failure().is_none());
-        assert!(!harness.reactor.logs.failure_record_attempted());
         assert_eq!(harness.reactor.next_deadline(harness.now), None);
         assert_eq!(
             recovered.as_slice(),
             b"level=warn kind=filter_default\r\nlevel=error kind=sink_failure failures=1\r\n"
+        );
+        assert_eq!(
+            recovered
+                .windows(b"kind=sink_failure".len())
+                .filter(|window| *window == b"kind=sink_failure")
+                .count(),
+            1
+        );
+        assert_eq!(
+            harness
+                .store
+                .enqueue(LogFilter::Info, Record::FilterUnrecognised),
+            QueueOutcome::Queued
+        );
+        let failed_again_at = harness.now;
+        assert_eq!(
+            harness.turn_into(&mut sink, failed_again_at),
+            TurnOutcome::Idle
+        );
+        assert_eq!(sink.calls, 3);
+        assert_eq!(harness.store.len(), 2);
+        assert_eq!(
+            harness.reactor.next_deadline(failed_again_at),
+            Some(failed_again_at + LOG_RETRY)
+        );
+        let mut second_recovered = Vec::new();
+        harness.advance(LOG_RETRY);
+        assert_eq!(
+            harness.turn_into(&mut second_recovered, harness.now),
+            TurnOutcome::Progress
+        );
+        assert!(harness.store.is_empty());
+        assert_eq!(harness.reactor.next_deadline(harness.now), None);
+        assert_eq!(
+            second_recovered.as_slice(),
+            b"level=warn kind=filter_default\r\nlevel=error kind=sink_failure failures=3\r\n"
         );
     }
 

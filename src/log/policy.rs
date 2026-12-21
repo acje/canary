@@ -195,32 +195,4 @@ impl LogPolicy {
         self.sink.failed = None;
         self.sink.failure_record_attempted = false;
     }
-
-    /// The instant of the last tick record, for reactor-side tests.
-    #[cfg(test)]
-    #[must_use]
-    pub(crate) const fn last_tick(&self) -> Option<Instant> {
-        self.tick.last
-    }
-
-    /// The latched drain failure, for reactor-side tests.
-    #[cfg(test)]
-    #[must_use]
-    pub(crate) const fn sink_failure(&self) -> Option<ErrorKind> {
-        self.sink.failed
-    }
-
-    /// The failed drain count, for reactor-side tests.
-    #[cfg(test)]
-    #[must_use]
-    pub(crate) const fn sink_failures(&self) -> u64 {
-        self.sink.failures
-    }
-
-    /// Whether the failure episode's record was attempted, for reactor-side tests.
-    #[cfg(test)]
-    #[must_use]
-    pub(crate) const fn failure_record_attempted(&self) -> bool {
-        self.sink.failure_record_attempted
-    }
 }
