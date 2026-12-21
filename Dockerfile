@@ -3,9 +3,8 @@
 FROM docker.io/library/rust:1.100-bookworm@sha256:1b9dc70890ec494e466c87f5ad41ad544bfb30ea6acc99a3e068c47a4ae3f23e AS build
 
 WORKDIR /src
-COPY Cargo.toml Cargo.lock rustfmt.toml deny.toml ./
+COPY Cargo.toml Cargo.lock ./
 COPY src ./src
-COPY tests ./tests
 RUN cargo build --release --locked
 
 # The runtime stage adds no packages to the slim base, creates no user, and
