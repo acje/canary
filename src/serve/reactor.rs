@@ -399,22 +399,13 @@ impl Reactor {
             TurnWait::Immediate => None,
             TurnWait::UntilDeadline => self.next_deadline(now),
         };
-        loop {
-            let timeout = match (wait, deadline) {
-                (TurnWait::Immediate, _) => Some(Duration::ZERO),
-                (TurnWait::UntilDeadline, Some(deadline)) => {
-                    Some(deadline.saturating_duration_since(Instant::now()))
-                }
-                (TurnWait::UntilDeadline, None) => None,
-            };
-            match self.poll.poll(&mut self.events, timeout) {
-                Ok(()) => break,
-                Err(error) if error.kind() == ErrorKind::Interrupted => {}
-                Err(error) => return Err(ServeError::Poll(error.kind())),
+        self.poll_until_ready(|| match (wait, deadline) {
+            (TurnWait::Immediate, _) => Some(Duration::ZERO),
+            (TurnWait::UntilDeadline, Some(deadline)) => {
+                Some(deadline.saturating_duration_since(Instant::now()))
             }
-        }
-        self.snapshot_tokens();
-        Ok(())
+            (TurnWait::UntilDeadline, None) => None,
+        })
     }
 
     fn snapshot_tokens(&mut self) {
@@ -426,12 +417,23 @@ impl Reactor {
         self.token_count = count;
     }
 
-    #[cfg(test)]
-    fn wait_bounded(&mut self, timeout: Duration) -> Result<(), ServeError> {
-        let started = Instant::now();
+    /// Polls until the poller reports readiness, then snapshots the tokens.
+    ///
+    /// `timeout` is called before every poll attempt so a retry re-derives its
+    /// wait from the caller's deadline; `None` blocks until readiness. The
+    /// token snapshot is taken once, only after a poll succeeds, and an error
+    /// leaves the previous snapshot untouched.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServeError::Poll`] when the poller fails with any kind other
+    /// than [`ErrorKind::Interrupted`].
+    fn poll_until_ready(
+        &mut self,
+        mut timeout: impl FnMut() -> Option<Duration>,
+    ) -> Result<(), ServeError> {
         loop {
-            let remaining = timeout.saturating_sub(started.elapsed());
-            match self.poll.poll(&mut self.events, Some(remaining)) {
+            match self.poll.poll(&mut self.events, timeout()) {
                 Ok(()) => break,
                 Err(error) if error.kind() == ErrorKind::Interrupted => {}
                 Err(error) => return Err(ServeError::Poll(error.kind())),
@@ -439,6 +441,12 @@ impl Reactor {
         }
         self.snapshot_tokens();
         Ok(())
+    }
+
+    #[cfg(test)]
+    fn wait_bounded(&mut self, timeout: Duration) -> Result<(), ServeError> {
+        let started = Instant::now();
+        self.poll_until_ready(|| Some(timeout.saturating_sub(started.elapsed())))
     }
 
     /// Performs one bounded turn over the readiness [`Reactor::wait`] collected.
