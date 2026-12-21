@@ -579,7 +579,7 @@ fn a_health_check_against_a_live_listener_succeeds_without_booting() {
 }
 
 #[test]
-fn a_health_check_against_a_closed_port_fails_with_one_line() {
+fn a_health_check_against_a_silent_listener_fails_with_one_line() {
     let listener = TcpListener::bind(("127.0.0.1", 0)).expect("the test holds a loopback port");
     let port = listener
         .local_addr()
@@ -598,6 +598,31 @@ fn a_health_check_against_a_closed_port_fails_with_one_line() {
     );
     assert!(
         finished.stderr[0].contains("cannot read the probe reply"),
+        "{:?}",
+        finished.stderr
+    );
+}
+
+#[test]
+fn a_health_check_against_a_closed_port_fails_with_one_line() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("the test claims a loopback port");
+    let port = listener
+        .local_addr()
+        .expect("the claimed port is readable")
+        .port()
+        .to_string();
+    drop(listener);
+    let finished = run_args_to_exit(&[("PORT", OsStr::new(&port))], &["--health-check"]);
+    assert_eq!(finished.status.code(), Some(1), "{:?}", finished.stderr);
+    assert!(finished.stdout.is_empty(), "{:?}", finished.stdout);
+    assert_eq!(finished.stderr.len(), 1, "{:?}", finished.stderr);
+    assert!(
+        finished.stderr[0].starts_with("canary: health check: "),
+        "{:?}",
+        finished.stderr
+    );
+    assert!(
+        finished.stderr[0].contains("cannot connect to the listener"),
         "{:?}",
         finished.stderr
     );
