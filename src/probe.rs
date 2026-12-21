@@ -207,7 +207,10 @@ fn judge_status(stream: &mut TcpStream) -> ProbeOutcome {
             Err(error) => return ProbeOutcome::Unhealthy(ProbeFailure::Read(error.kind())),
         }
     }
-    if buffer[..filled].starts_with(b"HTTP/1.1 200") {
+    let healthy = buffer[..filled]
+        .strip_prefix(b"HTTP/1.1 200")
+        .is_some_and(|rest| rest.starts_with(b" ") || rest.starts_with(b"\r\n"));
+    if healthy {
         ProbeOutcome::Healthy
     } else {
         ProbeOutcome::Unhealthy(ProbeFailure::MalformedStatus)
@@ -392,6 +395,39 @@ mod tests {
     fn a_two_hundred_status_line_is_healthy() {
         let reply = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
         assert_eq!(probe_reply(reply), ProbeOutcome::Healthy);
+    }
+
+    #[test]
+    fn a_two_hundred_status_line_accepts_a_space_or_crlf_boundary() {
+        for reply in [
+            &b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"[..],
+            &b"HTTP/1.1 200 \r\n"[..],
+            &b"HTTP/1.1 200\r\n"[..],
+        ] {
+            assert_eq!(
+                probe_reply(reply),
+                ProbeOutcome::Healthy,
+                "{}",
+                String::from_utf8_lossy(reply)
+            );
+        }
+    }
+
+    #[test]
+    fn a_two_hundred_status_code_requires_a_status_line_boundary() {
+        for reply in [
+            &b"HTTP/1.1 2000 OK\r\n\r\n"[..],
+            &b"HTTP/1.1 200X OK\r\n\r\n"[..],
+            &b"HTTP/1.1 200OK\r\n\r\n"[..],
+            &b"HTTP/1.1 200"[..],
+        ] {
+            assert_eq!(
+                probe_reply(reply),
+                ProbeOutcome::Unhealthy(ProbeFailure::MalformedStatus),
+                "{}",
+                String::from_utf8_lossy(reply)
+            );
+        }
     }
 
     #[test]
