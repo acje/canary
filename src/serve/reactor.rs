@@ -9,8 +9,9 @@
 //! listener accept (at most [`ACCEPT_PER_TURN`]), one visit to each connection
 //! that had an event (at most [`MAX_EVENTS`], each visited once), the
 //! absolute-deadline sweep, the aggregate tick, and exactly one bounded log
-//! drain. No step can exceed its budget, so a turn is bounded by construction and
-//! never blocks on a socket, on the signal pipe, or on the sink.
+//! drain. No step can exceed its budget, including the per-visit interrupt
+//! retry cap, so a turn is bounded by construction and never blocks on a
+//! socket, on the signal pipe, or on the sink.
 //!
 //! The signal token carries shutdown. [`ShutdownSignals`] owns the read end of a
 //! self-pipe and the write end a registered handler writes one byte to, and
@@ -59,6 +60,15 @@ pub(crate) const ACCEPT_PER_TURN: usize = 16;
 
 /// The bytes one turn may read from one connection.
 pub(crate) const READ_BYTES_PER_TURN: usize = MAX_HEAD_BYTES;
+
+/// The `Interrupted` reads one connection visit tolerates before yielding.
+///
+/// Owner: this reactor's connection read step. Scope: one reading slot for one
+/// visit. Units: [`ErrorKind::Interrupted`] read outcomes. Limit: 3, so the
+/// fourth interruption ends the visit. Exhaustion: the visit returns its
+/// accumulated progress and leaves the slot occupied for a later turn, so a
+/// signal stream cannot hold a turn past its bounds.
+pub(crate) const INTERRUPTED_READS_PER_VISIT: usize = 3;
 
 /// The bytes one turn may write to one connection.
 pub(crate) const WRITE_BYTES_PER_TURN: usize = 512;
@@ -728,10 +738,13 @@ impl Reactor {
     /// once, so a peer that half-closed behind its bytes would otherwise wait out
     /// its deadline instead of earning its `400`.
     ///
-    /// A read that answers [`ErrorKind::WouldBlock`] ends the visit, one that
-    /// answers [`ErrorKind::Interrupted`] retries without consuming the byte
-    /// budget, and every other read error closes and releases the slot without a
-    /// reply.
+    /// A read that answers [`ErrorKind::WouldBlock`] ends the visit. A read that
+    /// answers [`ErrorKind::Interrupted`] is counted per visit and retried
+    /// without consuming the byte budget up to
+    /// [`INTERRUPTED_READS_PER_VISIT`] times; the next interruption ends the
+    /// visit with its accumulated progress and leaves the slot occupied for a
+    /// later turn, so a signal stream cannot hold a turn past its bounds. Every
+    /// other read error closes and releases the slot without a reply.
     /// The kind of that error is deliberately not distinguished: the connection
     /// is unusable either way, and neither path moves the served or rejected
     /// counters.
@@ -745,6 +758,7 @@ impl Reactor {
         }
         let mut buffer = [0u8; READ_BYTES_PER_TURN];
         let mut read_any = false;
+        let mut interrupted = 0;
         while budget > 0 {
             let Some(stream) = self.slots.stream_mut(index) else {
                 return Ok(false);
@@ -753,7 +767,13 @@ impl Reactor {
                 Ok(0) => return self.read_eof(index),
                 Ok(read) => read,
                 Err(error) if error.kind() == ErrorKind::WouldBlock => return Ok(read_any),
-                Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+                Err(error) if error.kind() == ErrorKind::Interrupted => {
+                    interrupted += 1;
+                    if interrupted > INTERRUPTED_READS_PER_VISIT {
+                        return Ok(read_any);
+                    }
+                    continue;
+                }
                 Err(_) => {
                     self.release(index)?;
                     return Ok(true);
