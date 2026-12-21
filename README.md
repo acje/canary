@@ -7,7 +7,8 @@ live process from a loaded one with one request.
 
 AloxStyle: no async runtime, one owned reactor, bounded work per turn, a fixed
 connection table, and a bounded log queue. The normal dependency graph holds
-four crates: `libc`, `mio`, `signal-hook`, and its `signal-hook-registry`.
+six packages: `canary` and five third-party crates `libc`, `mio`, `signal-hook`,
+`signal-hook-registry`, and `errno` (transitive through `signal-hook-registry`).
 
 ## Replies
 
