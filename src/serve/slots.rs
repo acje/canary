@@ -5,7 +5,7 @@
 //! closed [`Connection`] state. A reading slot buffers at most [`super::HEAD_BYTES`]
 //! of request head and classifies it through [`crate::http::parse_head`]; a
 //! writing slot stores only the reply variant, a cursor, and the reply length,
-//! never rendered bytes; a closing slot accepts no further reads.
+//! never rendered bytes.
 
 use mio::net::TcpStream;
 use std::time::Instant;
@@ -45,8 +45,6 @@ pub(crate) enum ConnectionPhase {
     Reading,
     /// Writing the selected reply.
     Writing,
-    /// Closing the connection after the reply.
-    Closing,
 }
 
 #[expect(
@@ -63,7 +61,6 @@ enum Connection {
         cursor: usize,
         reply_len: usize,
     },
-    Closing,
 }
 
 struct Occupant {
@@ -152,7 +149,7 @@ impl Slots {
     pub(crate) fn head_room(&self, index: usize) -> Option<usize> {
         match &self.entries.get(index)?.as_ref()?.connection {
             Connection::Reading { len, .. } => Some(HEAD_BYTES.saturating_sub(*len)),
-            Connection::Writing { .. } | Connection::Closing => None,
+            Connection::Writing { .. } => None,
         }
     }
 
@@ -163,7 +160,7 @@ impl Slots {
     pub(crate) fn cursor(&self, index: usize) -> Option<usize> {
         match &self.entries.get(index)?.as_ref()?.connection {
             Connection::Writing { cursor, .. } => Some(*cursor),
-            Connection::Reading { .. } | Connection::Closing => None,
+            Connection::Reading { .. } => None,
         }
     }
 
@@ -256,7 +253,7 @@ impl Slots {
     pub(crate) fn pending(&self, index: usize) -> Option<ReplyChoice> {
         match &self.entries.get(index)?.as_ref()?.connection {
             Connection::Writing { pending, .. } => Some(*pending),
-            Connection::Reading { .. } | Connection::Closing => None,
+            Connection::Reading { .. } => None,
         }
     }
 
@@ -268,20 +265,7 @@ impl Slots {
         Some(match &self.entries.get(index)?.as_ref()?.connection {
             Connection::Reading { .. } => ConnectionPhase::Reading,
             Connection::Writing { .. } => ConnectionPhase::Writing,
-            Connection::Closing => ConnectionPhase::Closing,
         })
-    }
-
-    /// Marks slot `index` as closing so it accepts no further reads.
-    ///
-    /// Returns `false` for a vacant or out-of-range index.
-    #[must_use]
-    pub(crate) fn begin_close(&mut self, index: usize) -> bool {
-        let Some(occupant) = self.entries.get_mut(index).and_then(|entry| entry.as_mut()) else {
-            return false;
-        };
-        occupant.connection = Connection::Closing;
-        true
     }
 
     /// Removes every occupant past its deadline at `now` and yields its stream.
@@ -599,20 +583,6 @@ mod tests {
     }
 
     #[test]
-    fn closing_slot_rejects_further_reads() {
-        let fixture = Fixture::new();
-        let mut slots = Slots::new();
-        let now = Instant::now();
-        let (stream, _peer) = fixture.stream();
-        let index = slots.acquire(stream, now).unwrap();
-        assert!(slots.begin_close(index));
-        assert_eq!(slots.phase(index), Some(ConnectionPhase::Closing));
-        assert_eq!(slots.read_into(index, b"GET / HTTP/1.1\r\n\r\n"), None);
-        assert_eq!(slots.pending(index), None);
-        assert_eq!(slots.advance_written(index, 0), None);
-    }
-
-    #[test]
     fn vacant_slot_rejects_every_operation() {
         let mut slots = Slots::new();
         assert_eq!(slots.read_into(0, b"GET / HTTP/1.1\r\n\r\n"), None);
@@ -620,7 +590,6 @@ mod tests {
         assert_eq!(slots.pending(0), None);
         assert_eq!(slots.phase(0), None);
         assert!(!slots.begin_write(0, ReplyChoice::TooLarge, 1));
-        assert!(!slots.begin_close(0));
         assert_eq!(slots.len(), 0);
         assert!(slots.is_empty());
     }

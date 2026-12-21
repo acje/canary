@@ -712,10 +712,6 @@ impl Reactor {
         match self.slots.phase(index) {
             Some(ConnectionPhase::Reading) => self.read_ready(index),
             Some(ConnectionPhase::Writing) => self.write_ready(index),
-            Some(ConnectionPhase::Closing) => {
-                self.release(index)?;
-                Ok(true)
-            }
             None => Ok(false),
         }
     }
@@ -758,7 +754,10 @@ impl Reactor {
                 Ok(read) => read,
                 Err(error) if error.kind() == ErrorKind::WouldBlock => return Ok(read_any),
                 Err(error) if error.kind() == ErrorKind::Interrupted => continue,
-                Err(_) => return self.begin_close_and_release(index),
+                Err(_) => {
+                    self.release(index)?;
+                    return Ok(true);
+                }
             };
             budget = budget.saturating_sub(read);
             read_any = true;
@@ -785,7 +784,8 @@ impl Reactor {
     /// has made no request, so it is closed without a reply.
     fn read_eof(&mut self, index: usize) -> Result<bool, ServeError> {
         if self.slots.head_room(index) == Some(HEAD_BYTES) {
-            return self.begin_close_and_release(index);
+            self.release(index)?;
+            return Ok(true);
         }
         self.reject(index, ReplyChoice::BadRequest)
     }
@@ -869,13 +869,6 @@ impl Reactor {
             Some(WriteProgress::Remaining) => Ok(written > 0),
             None => Ok(false),
         }
-    }
-
-    /// Marks `index` closing, then deregisters and frees it.
-    fn begin_close_and_release(&mut self, index: usize) -> Result<bool, ServeError> {
-        let marked = self.slots.begin_close(index);
-        self.release(index)?;
-        Ok(marked)
     }
 
     /// Deregisters and frees `index`, reopening the listener if a slot is free.
