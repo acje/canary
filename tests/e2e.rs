@@ -794,6 +794,319 @@ fn a_non_unicode_filter_earns_the_notice_rather_than_silence() {
     );
 }
 
+/// A minimal parsed JSON value used to read cargo metadata structurally.
+enum Json {
+    Null,
+    Bool,
+    Number,
+    String(String),
+    Array(Vec<Json>),
+    Object(Vec<(String, Json)>),
+}
+
+/// A byte cursor parsing one JSON document into [`Json`].
+struct JsonParser<'a> {
+    source: &'a [u8],
+    position: usize,
+}
+
+impl<'a> JsonParser<'a> {
+    /// Parses the complete JSON document in `source`.
+    fn parse(source: &'a str) -> Result<Json, String> {
+        let mut parser = Self {
+            source: source.as_bytes(),
+            position: 0,
+        };
+        let value = parser.value()?;
+        parser.whitespace();
+        if parser.position != parser.source.len() {
+            return Err(parser.error("trailing bytes after the JSON value"));
+        }
+        Ok(value)
+    }
+
+    /// Consumes JSON whitespace at the cursor.
+    fn whitespace(&mut self) {
+        while matches!(
+            self.source.get(self.position).copied(),
+            Some(b' ' | b'\n' | b'\r' | b'\t')
+        ) {
+            self.position += 1;
+        }
+    }
+
+    /// Consumes `expected` when it is the next byte.
+    fn consume(&mut self, expected: u8) -> bool {
+        if self.source.get(self.position).copied() == Some(expected) {
+            self.position += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Consumes `expected` or returns a positioned parse error.
+    fn expect(&mut self, expected: u8) -> Result<(), String> {
+        if self.consume(expected) {
+            Ok(())
+        } else {
+            Err(self.error("unexpected byte"))
+        }
+    }
+
+    /// Formats a parse error with its byte position.
+    fn error(&self, message: &str) -> String {
+        let position = self.position;
+        format!("{message} at byte {position}")
+    }
+
+    /// Parses one JSON value at the cursor.
+    fn value(&mut self) -> Result<Json, String> {
+        self.whitespace();
+        let Some(byte) = self.source.get(self.position).copied() else {
+            return Err(self.error("expected a JSON value"));
+        };
+        match byte {
+            b'n' => {
+                self.literal(b"null")?;
+                Ok(Json::Null)
+            }
+            b't' | b'f' => {
+                self.literal(if byte == b't' { b"true" } else { b"false" })?;
+                Ok(Json::Bool)
+            }
+            b'"' => self.string().map(Json::String),
+            b'[' => self.array(),
+            b'{' => self.object(),
+            b'-' | b'0'..=b'9' => self.number(),
+            _ => Err(self.error("unexpected byte")),
+        }
+    }
+
+    /// Consumes one JSON literal keyword.
+    fn literal(&mut self, text: &[u8]) -> Result<(), String> {
+        let matches = self
+            .source
+            .get(self.position..)
+            .is_some_and(|rest| rest.starts_with(text));
+        if !matches {
+            return Err(self.error("expected a JSON literal"));
+        }
+        self.position += text.len();
+        Ok(())
+    }
+
+    /// Parses one quoted JSON string, decoding its escapes.
+    fn string(&mut self) -> Result<String, String> {
+        self.expect(b'"')?;
+        let mut bytes = Vec::new();
+        loop {
+            let Some(byte) = self.source.get(self.position).copied() else {
+                return Err(self.error("unterminated string"));
+            };
+            self.position += 1;
+            match byte {
+                b'"' => break,
+                b'\\' => self.escape(&mut bytes)?,
+                0x00..=0x1F => return Err(self.error("control byte in string")),
+                _ => bytes.push(byte),
+            }
+        }
+        String::from_utf8(bytes).map_err(|_| self.error("string is not UTF-8"))
+    }
+
+    /// Decodes one escape sequence after its leading backslash.
+    fn escape(&mut self, output: &mut Vec<u8>) -> Result<(), String> {
+        let Some(escaped) = self.source.get(self.position).copied() else {
+            return Err(self.error("unterminated escape"));
+        };
+        self.position += 1;
+        match escaped {
+            b'"' => output.push(b'"'),
+            b'\\' => output.push(b'\\'),
+            b'/' => output.push(b'/'),
+            b'b' => output.push(0x08),
+            b'f' => output.push(0x0C),
+            b'n' => output.push(b'\n'),
+            b'r' => output.push(b'\r'),
+            b't' => output.push(b'\t'),
+            b'u' => {
+                let first = self.hex_quad()?;
+                let scalar = if (0xD800..=0xDBFF).contains(&first) {
+                    let second = self.hex_quad_after_surrogate()?;
+                    if !(0xDC00..=0xDFFF).contains(&second) {
+                        return Err(self.error("invalid low surrogate"));
+                    }
+                    let Some(high) = first.checked_sub(0xD800) else {
+                        return Err(self.error("invalid high surrogate"));
+                    };
+                    let Some(low) = second.checked_sub(0xDC00) else {
+                        return Err(self.error("invalid low surrogate"));
+                    };
+                    0x10000 + (high << 10) + low
+                } else if (0xDC00..=0xDFFF).contains(&first) {
+                    return Err(self.error("unpaired low surrogate"));
+                } else {
+                    first
+                };
+                let Some(character) = char::from_u32(scalar) else {
+                    return Err(self.error("invalid unicode scalar"));
+                };
+                let mut buffer = [0_u8; 4];
+                output.extend_from_slice(character.encode_utf8(&mut buffer).as_bytes());
+            }
+            _ => return Err(self.error("invalid escape")),
+        }
+        Ok(())
+    }
+
+    /// Reads a four-digit `\uXXXX` hex escape.
+    fn hex_quad(&mut self) -> Result<u32, String> {
+        let Some(end) = self.position.checked_add(4) else {
+            return Err(self.error("truncated unicode escape"));
+        };
+        let Some(digits) = self.source.get(self.position..end) else {
+            return Err(self.error("truncated unicode escape"));
+        };
+        if !digits.iter().all(u8::is_ascii_hexdigit) {
+            return Err(self.error("invalid unicode escape"));
+        }
+        let Ok(text) = std::str::from_utf8(digits) else {
+            return Err(self.error("invalid unicode escape"));
+        };
+        let value =
+            u32::from_str_radix(text, 16).map_err(|_| self.error("invalid unicode escape"))?;
+        self.position = end;
+        Ok(value)
+    }
+
+    /// Parses the second `\uXXXX` escape of a surrogate pair.
+    fn hex_quad_after_surrogate(&mut self) -> Result<u32, String> {
+        if !self.consume(b'\\') || !self.consume(b'u') {
+            return Err(self.error("missing low surrogate escape"));
+        }
+        self.hex_quad()
+    }
+
+    /// Parses one JSON number at the cursor.
+    fn number(&mut self) -> Result<Json, String> {
+        self.consume(b'-');
+        match self.source.get(self.position).copied() {
+            Some(b'0') => self.position += 1,
+            Some(b'1'..=b'9') => {
+                self.position += 1;
+                self.digits();
+            }
+            _ => return Err(self.error("invalid number")),
+        }
+        if self.consume(b'.') {
+            let start = self.position;
+            self.digits();
+            if self.position == start {
+                return Err(self.error("invalid fraction"));
+            }
+        }
+        if matches!(self.source.get(self.position).copied(), Some(b'e' | b'E')) {
+            self.position += 1;
+            if matches!(self.source.get(self.position).copied(), Some(b'+' | b'-')) {
+                self.position += 1;
+            }
+            let start = self.position;
+            self.digits();
+            if self.position == start {
+                return Err(self.error("invalid exponent"));
+            }
+        }
+        Ok(Json::Number)
+    }
+
+    /// Consumes a run of ASCII digits.
+    fn digits(&mut self) {
+        while matches!(self.source.get(self.position).copied(), Some(b'0'..=b'9')) {
+            self.position += 1;
+        }
+    }
+
+    /// Parses one JSON array at the cursor.
+    fn array(&mut self) -> Result<Json, String> {
+        self.expect(b'[')?;
+        let mut values = Vec::new();
+        self.whitespace();
+        if self.consume(b']') {
+            return Ok(Json::Array(values));
+        }
+        loop {
+            values.push(self.value()?);
+            self.whitespace();
+            if self.consume(b']') {
+                break;
+            }
+            self.expect(b',')?;
+        }
+        Ok(Json::Array(values))
+    }
+
+    /// Parses one JSON object at the cursor.
+    fn object(&mut self) -> Result<Json, String> {
+        self.expect(b'{')?;
+        let mut entries = Vec::new();
+        self.whitespace();
+        if self.consume(b'}') {
+            return Ok(Json::Object(entries));
+        }
+        loop {
+            self.whitespace();
+            let key = self.string()?;
+            self.whitespace();
+            self.expect(b':')?;
+            let value = self.value()?;
+            entries.push((key, value));
+            self.whitespace();
+            if self.consume(b'}') {
+                break;
+            }
+            self.expect(b',')?;
+        }
+        Ok(Json::Object(entries))
+    }
+}
+
+/// The value of `field` in a parsed JSON object, if present.
+fn object_field<'a>(fields: &'a [(String, Json)], field: &str) -> Option<&'a Json> {
+    fields
+        .iter()
+        .find_map(|(key, value)| (key == field).then_some(value))
+}
+
+/// Extracts `packages[*].dependencies[*].req` strings from cargo metadata JSON.
+fn dependency_requirements(metadata: &str) -> Result<Vec<String>, String> {
+    let Json::Object(root) = JsonParser::parse(metadata)? else {
+        return Err("cargo metadata root is not an object".to_owned());
+    };
+    let Some(Json::Array(packages)) = object_field(&root, "packages") else {
+        return Err("cargo metadata has no `packages` array".to_owned());
+    };
+    let mut requirements = Vec::new();
+    for package in packages {
+        let Json::Object(package) = package else {
+            return Err("cargo metadata package is not an object".to_owned());
+        };
+        let Some(Json::Array(dependencies)) = object_field(package, "dependencies") else {
+            return Err("cargo metadata package has no `dependencies` array".to_owned());
+        };
+        for dependency in dependencies {
+            let Json::Object(dependency) = dependency else {
+                return Err("cargo metadata dependency is not an object".to_owned());
+            };
+            let Some(Json::String(requirement)) = object_field(dependency, "req") else {
+                return Err("cargo metadata dependency has no string `req`".to_owned());
+            };
+            requirements.push(requirement.clone());
+        }
+    }
+    Ok(requirements)
+}
+
 #[test]
 fn the_manifest_pins_every_dependency_exactly() {
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| OsString::from("cargo"));
@@ -808,20 +1121,53 @@ fn the_manifest_pins_every_dependency_exactly() {
         String::from_utf8_lossy(&metadata.stderr)
     );
     let output = String::from_utf8(metadata.stdout).expect("cargo metadata prints UTF-8");
-    assert!(
-        output.contains("\"dependencies\":["),
-        "cargo metadata printed no dependencies array: {output}"
-    );
-    let requirements: Vec<&str> = output
-        .split("\"req\":\"")
-        .skip(1)
-        .map(|tail| tail.split('"').next().expect("the requirement is quoted"))
-        .collect();
+    let requirements = match dependency_requirements(&output) {
+        Ok(requirements) => requirements,
+        Err(error) => panic!("cargo metadata is malformed: {error}: {output}"),
+    };
     assert!(
         !requirements.is_empty(),
         "the dependencies array declares no requirements: {output}"
     );
-    for requirement in requirements {
+    for requirement in &requirements {
         assert!(is_exact_pin(requirement), "{requirement:?}: {output}");
     }
+}
+
+#[test]
+fn manifest_requirement_extraction_ignores_decoy_req_text() {
+    let fixture = r#"{
+        "packages": [
+            {
+                "name": "canary",
+                "description": "decoy \"req\":\"=9.9.9\" and escaped \\\"req\\\":\\\"=8.8.8\\\"",
+                "metadata": {"note": "req\":\"=7.7.7\""},
+                "dependencies": [
+                    {
+                        "name": "libc",
+                        "req": "=0.2.191",
+                        "features": ["req\":\"=6.6.6\"", "escaped \\\"req\\\":\\\"=5.5.5\\\""]
+                    },
+                    {"name": "mio", "req": "=1.2.5"}
+                ]
+            },
+            {
+                "name": "member",
+                "description": "workspace member decoy \"req\":\"=3.3.3\"",
+                "dependencies": [
+                    {"name": "signal-hook", "req": "=0.4.6"}
+                ]
+            }
+        ],
+        "metadata": {"note": "\"req\":\"=4.4.4\""}
+    }"#;
+    let requirements = dependency_requirements(fixture).expect("the synthetic metadata parses");
+    assert_eq!(
+        requirements,
+        [
+            "=0.2.191".to_owned(),
+            "=1.2.5".to_owned(),
+            "=0.4.6".to_owned()
+        ]
+    );
 }
