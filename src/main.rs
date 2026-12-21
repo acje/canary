@@ -9,16 +9,67 @@ use std::time::Instant;
 
 use mio::net::TcpListener;
 
-use canary::config::RuntimePlan;
+use canary::config::{ConfigError, RuntimePlan};
 use canary::exit::ExitCode;
 use canary::http::ResponsePlan;
 use canary::log::sink::{self, DrainBudget, FLUSH_DEADLINE, NonblockingStdout};
-use canary::log::{LogQueue, QueueOutcome, Record};
+use canary::log::{LogQueue, LogQueueError, QueueOutcome, Record};
 use canary::probe::{self, Invocation, ProbeOutcome};
-use canary::serve::{Reactor, ShutdownReport, ShutdownSignals, TurnOutcome, TurnWait};
+use canary::serve::{Reactor, ServeError, ShutdownReport, ShutdownSignals, TurnOutcome, TurnWait};
 
 /// The one-line diagnostic an invocation the process does not implement earns.
 const USAGE: &str = "usage: canary [--health-check]";
+
+/// A startup failure whose exact report and exit code `run` owns.
+enum StartupError {
+    /// The runtime plan rejected its configuration.
+    Plan(ConfigError),
+    /// The shutdown self-pipe or signal handlers could not be installed.
+    Signals(io::Error),
+    /// The fixed log queue could not be reserved.
+    Queue(LogQueueError),
+    /// Standard output could not be switched to nonblocking mode.
+    Stdout(io::Error),
+    /// The listener could not bind `address`.
+    Bind {
+        /// The address the listener was asked to bind.
+        address: SocketAddr,
+        /// The operating-system bind or nonblocking error.
+        error: io::Error,
+    },
+    /// The bound listener address could not be read.
+    LocalAddr(io::Error),
+    /// The reactor could not register its sources.
+    Reactor(ServeError),
+}
+
+impl StartupError {
+    /// The process status this startup failure reports.
+    const fn exit_code(&self) -> ExitCode {
+        match self {
+            Self::Plan(_) | Self::Stdout(_) | Self::Bind { .. } => ExitCode::Config,
+            Self::Signals(_) | Self::Queue(_) | Self::LocalAddr(_) | Self::Reactor(_) => {
+                ExitCode::Software
+            }
+        }
+    }
+}
+
+impl fmt::Display for StartupError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Plan(error) => write!(formatter, "{error}"),
+            Self::Signals(error) => {
+                write!(formatter, "cannot install the shutdown signals: {error}")
+            }
+            Self::Queue(error) => write!(formatter, "cannot reserve the log queue: {error}"),
+            Self::Stdout(error) => write!(formatter, "cannot prepare standard output: {error}"),
+            Self::Bind { address, error } => write!(formatter, "cannot bind {address}: {error}"),
+            Self::LocalAddr(error) => write!(formatter, "cannot read the bound address: {error}"),
+            Self::Reactor(error) => write!(formatter, "{error}"),
+        }
+    }
+}
 
 /// Dispatches the invocation before any boot work and exits with its status.
 ///
@@ -57,57 +108,32 @@ fn process_status(invocation: Invocation) -> i32 {
 fn run() -> ExitCode {
     let plan = match RuntimePlan::from_env() {
         Ok(plan) => plan,
-        Err(error) => return failed(error, ExitCode::Config),
+        Err(error) => return fail_startup(StartupError::Plan(error)),
     };
 
     let signals = match ShutdownSignals::install() {
         Ok(signals) => signals,
-        Err(error) => {
-            return failed(
-                format_args!("cannot install the shutdown signals: {error}"),
-                ExitCode::Software,
-            );
-        }
+        Err(error) => return fail_startup(StartupError::Signals(error)),
     };
 
     let mut store = match LogQueue::new() {
         Ok(store) => store,
-        Err(error) => {
-            return failed(
-                format_args!("cannot reserve the log queue: {error}"),
-                ExitCode::Software,
-            );
-        }
+        Err(error) => return fail_startup(StartupError::Queue(error)),
     };
 
     let mut sink = match NonblockingStdout::open() {
         Ok(sink) => sink,
-        Err(error) => {
-            return failed(
-                format_args!("cannot prepare standard output: {error}"),
-                ExitCode::Config,
-            );
-        }
+        Err(error) => return fail_startup(StartupError::Stdout(error)),
     };
 
     let address = SocketAddr::from(([0, 0, 0, 0], plan.listen.port()));
     let listener = match bind_listener(address) {
         Ok(listener) => listener,
-        Err(error) => {
-            return failed(
-                format_args!("cannot bind {address}: {error}"),
-                ExitCode::Config,
-            );
-        }
+        Err(error) => return fail_startup(StartupError::Bind { address, error }),
     };
     let bind = match listener.local_addr() {
         Ok(bind) => bind,
-        Err(error) => {
-            return failed(
-                format_args!("cannot read the bound address: {error}"),
-                ExitCode::Software,
-            );
-        }
+        Err(error) => return fail_startup(StartupError::LocalAddr(error)),
     };
 
     let _ = store.enqueue(plan.filter, Record::Startup { bind });
@@ -128,7 +154,7 @@ fn run() -> ExitCode {
         ResponsePlan::new(env!("CARGO_PKG_VERSION")),
     ) {
         Ok(reactor) => reactor,
-        Err(error) => return failed(error, ExitCode::Software),
+        Err(error) => return fail_startup(StartupError::Reactor(error)),
     };
 
     loop {
@@ -184,12 +210,80 @@ fn failed(message: impl fmt::Display, code: ExitCode) -> ExitCode {
     code
 }
 
+/// Reports a startup failure through [`failed`] with its mapped exit code.
+fn fail_startup(error: StartupError) -> ExitCode {
+    let code = error.exit_code();
+    failed(error, code)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::shutdown_flush_incomplete;
+    use super::{StartupError, shutdown_flush_incomplete};
+    use canary::config::ConfigError;
+    use canary::exit::ExitCode;
     use canary::log::sink::DrainOutcome;
-    use canary::log::{Counters, LogFilter, LogQueue, QueueOutcome, Record};
-    use canary::serve::ShutdownReport;
+    use canary::log::{Counters, LogFilter, LogQueue, LogQueueError, QueueOutcome, Record};
+    use canary::port::PortError;
+    use canary::serve::{ServeError, ShutdownReport};
+    use std::io::{self, ErrorKind};
+    use std::net::SocketAddr;
+
+    #[test]
+    fn startup_errors_keep_exact_display_and_exit_codes() {
+        let address = "0.0.0.0:8080".parse::<SocketAddr>().unwrap();
+        let cases = [
+            (
+                StartupError::Plan(ConfigError::Port(PortError::Missing)),
+                "PORT: PORT is not set",
+                ExitCode::Config,
+                78,
+            ),
+            (
+                StartupError::Signals(io::Error::other("signal detail")),
+                "cannot install the shutdown signals: signal detail",
+                ExitCode::Software,
+                70,
+            ),
+            (
+                StartupError::Queue(LogQueueError::Reserve),
+                "cannot reserve the log queue: the fixed log queue buffer could not be reserved",
+                ExitCode::Software,
+                70,
+            ),
+            (
+                StartupError::Stdout(io::Error::other("stdout detail")),
+                "cannot prepare standard output: stdout detail",
+                ExitCode::Config,
+                78,
+            ),
+            (
+                StartupError::Bind {
+                    address,
+                    error: io::Error::other("bind detail"),
+                },
+                "cannot bind 0.0.0.0:8080: bind detail",
+                ExitCode::Config,
+                78,
+            ),
+            (
+                StartupError::LocalAddr(io::Error::other("bound detail")),
+                "cannot read the bound address: bound detail",
+                ExitCode::Software,
+                70,
+            ),
+            (
+                StartupError::Reactor(ServeError::Poll(ErrorKind::WouldBlock)),
+                "reactor poll failed: WouldBlock",
+                ExitCode::Software,
+                70,
+            ),
+        ];
+        for (error, message, code, status) in cases {
+            assert_eq!(error.to_string(), message);
+            assert_eq!(error.exit_code(), code);
+            assert_eq!(error.exit_code().code(), status);
+        }
+    }
 
     fn report(final_record: QueueOutcome) -> ShutdownReport {
         ShutdownReport {
