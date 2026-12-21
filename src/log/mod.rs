@@ -28,6 +28,7 @@
 //! Records leave the queue through [`sink::drain`], which never blocks and never
 //! allocates.
 
+pub(crate) mod policy;
 pub mod sink;
 
 use std::fmt::{self, Write as _};

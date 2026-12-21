@@ -13,6 +13,10 @@
 //! retry cap, so a turn is bounded by construction and never blocks on a
 //! socket, on the signal pipe, or on the sink.
 //!
+//! The aggregate tick, drain retry, and sink-health policy are owned by
+//! [`LogPolicy`]: the reactor calls it once per turn and composes its deadline
+//! with the socket deadlines.
+//!
 //! The signal token carries shutdown. [`ShutdownSignals`] owns the read end of a
 //! self-pipe and the write end a registered handler writes one byte to, and
 //! [`Reactor::new`] registers the read end at [`TOKEN_SIGNAL`]. The turn that
@@ -33,7 +37,8 @@ use mio::net::TcpListener;
 use mio::{Events, Interest, Poll, Token};
 
 use crate::http::{MAX_HEAD_BYTES, MAX_REPLY_BYTES, ParseOutcome, Reply, ResponsePlan};
-use crate::log::sink::{self, DrainBudget, DrainOutcome, FLUSH_DEADLINE, LOG_RETRY};
+use crate::log::policy::LogPolicy;
+use crate::log::sink::{self, DrainBudget, DrainOutcome, FLUSH_DEADLINE};
 use crate::log::{Counters, LogFilter, LogQueue, QueueOutcome, Record};
 
 use super::signal::ShutdownSignals;
@@ -75,14 +80,6 @@ pub(crate) const WRITE_BYTES_PER_TURN: usize = 512;
 
 /// The poll token of the last connection slot, which must fit the token space.
 const TOKEN_LAST_CONNECTION: usize = TOKEN_FIRST_CONNECTION + MAX_CONNECTIONS - 1;
-
-/// The interval between two aggregate tick records.
-///
-/// Owner: this reactor. Scope: one reactor, aggregate across connections. Units:
-/// wall-clock time. Limit: one second, so [`Record::Tick`] costs the sink at most
-/// one line per second however much traffic arrives. Exhaustion: a tick the
-/// interval does not admit waits for the next [`Reactor::next_deadline`].
-pub(crate) const TICK_INTERVAL: Duration = Duration::from_secs(1);
 
 /// The bytes one turn reads from the shutdown pipe in a single read.
 pub(crate) const SIGNAL_DRAIN_BYTES: usize = 64;
@@ -206,29 +203,6 @@ impl fmt::Display for ServeError {
 
 impl std::error::Error for ServeError {}
 
-/// The sink's failure state between drains.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-struct SinkHealth {
-    /// The kind of the drain failure the reactor has not yet recovered from.
-    failed: Option<ErrorKind>,
-    /// Whether this failure episode has already attempted a record; a filtered
-    /// attempt counts as handled.
-    failure_record_attempted: bool,
-    /// The failed drains counted since startup.
-    failures: u64,
-}
-
-/// The aggregate counter sample the tick record reports.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-struct TickLedger {
-    /// The instant of the last tick record, absent before the first one.
-    last: Option<Instant>,
-    /// The served count the last tick reported.
-    last_served: u64,
-    /// The rejected count the last tick reported.
-    last_rejected: u64,
-}
-
 /// The single owner of the listener, the connection slots, the shutdown source,
 /// and the poller.
 pub struct Reactor {
@@ -243,9 +217,7 @@ pub struct Reactor {
     token_count: usize,
     signals: ShutdownSignals,
     shutting_down: bool,
-    sink: SinkHealth,
-    tick: TickLedger,
-    log_retry_at: Option<Instant>,
+    logs: LogPolicy,
     served: u64,
     rejected: u64,
 }
@@ -321,9 +293,7 @@ impl Reactor {
             token_count: 0,
             signals,
             shutting_down: false,
-            sink: SinkHealth::default(),
-            tick: TickLedger::default(),
-            log_retry_at: None,
+            logs: LogPolicy::default(),
             served: 0,
             rejected: 0,
         })
@@ -386,6 +356,8 @@ impl Reactor {
     ///
     /// `now` is the instant the caller sampled before waiting, so this value
     /// bounds the wait only; it never dates the work [`Reactor::turn`] performs.
+    /// The log retry and aggregate tick deadlines come from
+    /// [`LogPolicy::deadline`].
     #[must_use]
     pub(crate) fn next_deadline(&self, now: Instant) -> Option<Instant> {
         if self.accept_backlog {
@@ -393,30 +365,12 @@ impl Reactor {
         }
         [
             self.slots.earliest_deadline(),
-            self.log_retry_at,
-            self.tick_deadline(now),
+            self.logs.deadline(now, self.served, self.rejected),
         ]
         .into_iter()
         .flatten()
         .min()
         .map(|deadline| deadline.max(now))
-    }
-
-    /// The instant the aggregate tick is next due, while the counters moved.
-    ///
-    /// A tick is due [`TICK_INTERVAL`] after the last sample, and at once when no
-    /// sample exists yet, which is why the deadline is `now` for a reactor whose
-    /// counters just left zero.
-    fn tick_deadline(&self, now: Instant) -> Option<Instant> {
-        if !self.tick_moved() {
-            return None;
-        }
-        Some(self.tick.last.map_or(now, |last| last + TICK_INTERVAL))
-    }
-
-    /// Whether the counters moved since the last tick record.
-    const fn tick_moved(&self) -> bool {
-        self.served != self.tick.last_served || self.rejected != self.tick.last_rejected
     }
 
     /// Waits for readiness and snapshots the tokens [`Reactor::turn`] acts on.
@@ -558,8 +512,10 @@ impl Reactor {
             progress |= self.visit(index)?;
         }
         progress |= self.expire(now)?;
-        progress |= self.tick(store, filter, now);
-        progress |= self.drain_logs(store, filter, sink, now);
+        progress |= self
+            .logs
+            .tick(store, filter, now, self.served, self.rejected);
+        progress |= self.logs.drain(store, filter, sink, now);
         Ok(if progress {
             TurnOutcome::Progress
         } else {
@@ -632,41 +588,6 @@ impl Reactor {
         }
         self.shutting_down = true;
         Ok(())
-    }
-
-    /// Queues the aggregate counter sample when it is due and the counters moved.
-    ///
-    /// The sample is due [`TICK_INTERVAL`] after the last one and immediately when
-    /// there is none, so the first request after startup is reported at once and
-    /// every later change waits for the interval. The snapshot advances with the
-    /// attempt rather than with the write, so a queue that refused the record
-    /// costs one retry per interval instead of a retry per turn.
-    fn tick(&mut self, store: &mut LogQueue, filter: LogFilter, now: Instant) -> bool {
-        if self
-            .tick_deadline(now)
-            .is_none_or(|deadline| deadline > now)
-        {
-            return false;
-        }
-        let record = Record::Tick(Counters {
-            served: self.served,
-            rejected: self.rejected,
-            dropped: store.dropped(),
-        });
-        self.tick.last = Some(now);
-        match store.enqueue(filter, record) {
-            QueueOutcome::Queued => {
-                self.tick.last_served = self.served;
-                self.tick.last_rejected = self.rejected;
-                true
-            }
-            QueueOutcome::Filtered => {
-                self.tick.last_served = self.served;
-                self.tick.last_rejected = self.rejected;
-                false
-            }
-            QueueOutcome::Dropped => false,
-        }
     }
 
     /// Accepts pending connections up to the per-turn budget.
@@ -940,77 +861,6 @@ impl Reactor {
         Ok(count > 0)
     }
 
-    /// Drains the log queue once and schedules the deadline the outcome earns.
-    ///
-    /// A queue the sink refused, or one the sink failed to take, retries after
-    /// [`LOG_RETRY`]; a productive drain that left records queued reports `now`,
-    /// so the next turn drains again instead of waiting for an unrelated event.
-    /// Only an empty queue or an idle drain leaves the reactor without a log
-    /// deadline.
-    ///
-    /// A failed drain latches the sink: no drain is offered again before the
-    /// retry deadline, so a broken sink costs one attempt per second instead of
-    /// one per turn. The first failure of an episode attempts its one
-    /// [`Record::SinkFailure`], and a filtered attempt counts as handled; a drain
-    /// the sink takes clears the latch, which makes the next failure a new
-    /// episode.
-    fn drain_logs(
-        &mut self,
-        store: &mut LogQueue,
-        filter: LogFilter,
-        sink: &mut impl Write,
-        now: Instant,
-    ) -> bool {
-        if !self.drain_due(now) {
-            return false;
-        }
-        match sink::drain(store, sink, DrainBudget::DEFAULT) {
-            DrainOutcome::Failed { kind } => {
-                self.sink.failed = Some(kind);
-                self.sink.failures = self.sink.failures.saturating_add(1);
-                self.log_retry_at = Some(now + LOG_RETRY);
-                if !self.sink.failure_record_attempted {
-                    self.sink.failure_record_attempted = store.enqueue(
-                        filter,
-                        Record::SinkFailure {
-                            failures: self.sink.failures,
-                        },
-                    ) != QueueOutcome::Dropped;
-                }
-                false
-            }
-            DrainOutcome::Stalled => {
-                self.log_retry_at = Some(now + LOG_RETRY);
-                false
-            }
-            DrainOutcome::Moved { .. } => {
-                self.recover_sink();
-                self.log_retry_at = (!store.is_empty()).then_some(now);
-                true
-            }
-            DrainOutcome::Idle => {
-                self.recover_sink();
-                self.log_retry_at = None;
-                false
-            }
-        }
-    }
-
-    /// Whether this turn may offer the queue to the sink.
-    ///
-    /// Only a latched failure suppresses a drain, and only until the retry
-    /// deadline that failure scheduled. A stalled sink is retried every turn and
-    /// kept from spinning by [`Reactor::next_deadline`].
-    fn drain_due(&self, now: Instant) -> bool {
-        self.sink.failed.is_none() || self.log_retry_at.is_none_or(|retry| now >= retry)
-    }
-
-    /// Clears the sink's failure latch after a drain the sink took.
-    const fn recover_sink(&mut self) {
-        self.sink.failed = None;
-        self.sink.failure_record_attempted = false;
-    }
-
     /// Registers or deregisters the listener so `registered` holds afterwards.
     fn set_listener_registered(&mut self, registered: bool) -> Result<(), ServeError> {
         match (self.listener_registered, registered) {
@@ -1065,10 +915,11 @@ fn reply_bytes(plan: &ResponsePlan, pending: ReplyChoice) -> &[u8] {
 #[cfg(test)]
 mod tests {
     use super::{
-        ACCEPT_PER_TURN, Reactor, ServeError, ShutdownSignals, TICK_INTERVAL, TOKEN_LISTENER,
-        TOKEN_SIGNAL, TurnOutcome, TurnWait, connection_slot, connection_token,
+        ACCEPT_PER_TURN, Reactor, ServeError, ShutdownSignals, TOKEN_LISTENER, TOKEN_SIGNAL,
+        TurnOutcome, TurnWait, connection_slot, connection_token,
     };
     use crate::http::ResponsePlan;
+    use crate::log::policy::TICK_INTERVAL;
     use crate::log::sink::{self, DrainOutcome, LOG_RETRY};
     use crate::log::{Counters, LogFilter, LogQueue, QUEUE_SLOTS, QueueOutcome, Record};
     use crate::serve::{CONNECTION_DEADLINE, HEAD_BYTES, MAX_CONNECTIONS};
@@ -1733,7 +1584,7 @@ mod tests {
             harness.sink.as_slice(),
             b"level=info kind=tick served=1 rejected=0 dropped=0\r\n"
         );
-        let tick_at = harness.reactor.tick.last.unwrap();
+        let tick_at = harness.reactor.logs.last_tick().unwrap();
         assert_eq!(harness.reactor.next_deadline(harness.now), None);
         harness.advance(TICK_INTERVAL / 2);
         let received = harness.exchange_driven(b"GET / HTTP/1.1\r\n\r\n", |harness| {
@@ -1793,7 +1644,10 @@ mod tests {
         );
         assert_eq!(sink.calls, 1);
         assert_eq!(harness.store.len(), 2);
-        assert_eq!(harness.reactor.sink.failed, Some(ErrorKind::BrokenPipe));
+        assert_eq!(
+            harness.reactor.logs.sink_failure(),
+            Some(ErrorKind::BrokenPipe)
+        );
         assert_eq!(
             harness.reactor.next_deadline(failed_at),
             Some(failed_at + LOG_RETRY)
@@ -1825,7 +1679,7 @@ mod tests {
         );
         assert_eq!(sink.calls, 2);
         assert_eq!(harness.store.len(), 2);
-        assert_eq!(harness.reactor.sink.failures, 2);
+        assert_eq!(harness.reactor.logs.sink_failures(), 2);
         let mut recovered = Vec::new();
         harness.advance(LOG_RETRY);
         harness
@@ -1845,8 +1699,8 @@ mod tests {
             TurnOutcome::Progress
         );
         assert!(harness.store.is_empty());
-        assert!(harness.reactor.sink.failed.is_none());
-        assert!(!harness.reactor.sink.failure_record_attempted);
+        assert!(harness.reactor.logs.sink_failure().is_none());
+        assert!(!harness.reactor.logs.failure_record_attempted());
         assert_eq!(harness.reactor.next_deadline(harness.now), None);
         assert_eq!(
             recovered.as_slice(),
