@@ -601,7 +601,9 @@ mod tests {
     fn complete(head: &[u8]) -> Request {
         match parse_head(head) {
             ParseOutcome::Complete(request) => request,
-            other @ (ParseOutcome::Incomplete | ParseOutcome::Malformed(_) | ParseOutcome::TooLarge) => {
+            other @ (ParseOutcome::Incomplete
+            | ParseOutcome::Malformed(_)
+            | ParseOutcome::TooLarge) => {
                 panic!("expected a complete request, got {other:?}")
             }
         }
