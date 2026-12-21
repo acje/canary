@@ -42,7 +42,7 @@ use crate::log::sink::{self, DrainBudget, DrainOutcome, FLUSH_DEADLINE};
 use crate::log::{Counters, LogFilter, LogQueue, QueueOutcome, Record};
 
 use super::signal::ShutdownSignals;
-use super::slots::{ConnectionPhase, ReplyChoice, Slots, WriteProgress};
+use super::slots::{ConnectionPhase, ReplyChoice, SlotIndex, Slots, WriteProgress};
 use super::{HEAD_BYTES, MAX_CONNECTIONS};
 
 /// The poll token of the listening socket.
@@ -112,8 +112,8 @@ const _: () = assert!(
 
 /// The poll token that names the connection in slot `index`.
 #[must_use]
-pub(crate) const fn connection_token(index: usize) -> Token {
-    Token(TOKEN_FIRST_CONNECTION + index)
+pub(crate) const fn connection_token(index: SlotIndex) -> Token {
+    Token(TOKEN_FIRST_CONNECTION + index.get())
 }
 
 /// The slot a connection token names.
@@ -121,13 +121,9 @@ pub(crate) const fn connection_token(index: usize) -> Token {
 /// Returns `None` for the listener token, the signal token, and every token past
 /// the last connection slot.
 #[must_use]
-pub(crate) const fn connection_slot(token: Token) -> Option<usize> {
+pub(crate) const fn connection_slot(token: Token) -> Option<SlotIndex> {
     let index = token.0.wrapping_sub(TOKEN_FIRST_CONNECTION);
-    if index < MAX_CONNECTIONS {
-        Some(index)
-    } else {
-        None
-    }
+    SlotIndex::from_offset(index)
 }
 
 /// How long one turn waits for work.
@@ -505,10 +501,10 @@ impl Reactor {
             let Some(index) = connection_slot(self.tokens[position]) else {
                 continue;
             };
-            if visited[index] {
+            if visited[index.get()] {
                 continue;
             }
-            visited[index] = true;
+            visited[index.get()] = true;
             progress |= self.visit(index)?;
         }
         progress |= self.expire(now)?;
@@ -639,7 +635,7 @@ impl Reactor {
     }
 
     /// Visits the connection in `index` once, following its current phase.
-    fn visit(&mut self, index: usize) -> Result<bool, ServeError> {
+    fn visit(&mut self, index: SlotIndex) -> Result<bool, ServeError> {
         match self.slots.phase(index) {
             Some(ConnectionPhase::Reading) => self.read_ready(index),
             Some(ConnectionPhase::Writing) => self.write_ready(index),
@@ -669,7 +665,7 @@ impl Reactor {
     /// The kind of that error is deliberately not distinguished: the connection
     /// is unusable either way, and neither path moves the served or rejected
     /// counters.
-    fn read_ready(&mut self, index: usize) -> Result<bool, ServeError> {
+    fn read_ready(&mut self, index: SlotIndex) -> Result<bool, ServeError> {
         let Some(room) = self.slots.head_room(index) else {
             return Ok(false);
         };
@@ -723,7 +719,7 @@ impl Reactor {
     /// its head before the terminator, which is a client error answered `400`
     /// exactly like a malformed line. A peer that closed without sending a byte
     /// has made no request, so it is closed without a reply.
-    fn read_eof(&mut self, index: usize) -> Result<bool, ServeError> {
+    fn read_eof(&mut self, index: SlotIndex) -> Result<bool, ServeError> {
         if self.slots.head_room(index) == Some(HEAD_BYTES) {
             self.release(index)?;
             return Ok(true);
@@ -736,7 +732,7 @@ impl Reactor {
     /// The reply length is read from the same [`reply_bytes`] call the write path
     /// uses, so the bytes stored as the write's total and the bytes written can
     /// never disagree.
-    fn begin_write(&mut self, index: usize, pending: ReplyChoice) -> Result<bool, ServeError> {
+    fn begin_write(&mut self, index: SlotIndex, pending: ReplyChoice) -> Result<bool, ServeError> {
         let total_len = reply_bytes(&self.plan, pending).len();
         if !self.slots.begin_write(index, pending, total_len) {
             return Ok(false);
@@ -746,7 +742,7 @@ impl Reactor {
     }
 
     /// Moves a reading slot into a rejected reply and counts the rejection.
-    fn reject(&mut self, index: usize, pending: ReplyChoice) -> Result<bool, ServeError> {
+    fn reject(&mut self, index: SlotIndex, pending: ReplyChoice) -> Result<bool, ServeError> {
         if !self.begin_write(index, pending)? {
             return Ok(false);
         }
@@ -769,7 +765,7 @@ impl Reactor {
     /// reply is 153 bytes, so an empty kernel send buffer always accepts a whole
     /// reply. The [`Slots::advance_written`] cursor test is the portable proof of
     /// the arithmetic this path relies on.
-    fn write_ready(&mut self, index: usize) -> Result<bool, ServeError> {
+    fn write_ready(&mut self, index: SlotIndex) -> Result<bool, ServeError> {
         let Some(pending) = self.slots.pending(index) else {
             return Ok(false);
         };
@@ -818,7 +814,7 @@ impl Reactor {
     /// accept backlog is marked pending: connections may have queued while no
     /// interest was registered, and the poller announces a listening socket
     /// edge-wise, so the next turn must try an accept without waiting for an edge.
-    fn release(&mut self, index: usize) -> Result<(), ServeError> {
+    fn release(&mut self, index: SlotIndex) -> Result<(), ServeError> {
         let reopen = !self.listener_registered;
         if let Some(stream) = self.slots.stream_mut(index) {
             self.poll
@@ -887,7 +883,7 @@ impl Reactor {
     /// Replaces the poll interest of the occupied slot `index`.
     fn set_connection_interest(
         &mut self,
-        index: usize,
+        index: SlotIndex,
         interest: Interest,
     ) -> Result<(), ServeError> {
         let Some(stream) = self.slots.stream_mut(index) else {
@@ -915,8 +911,8 @@ fn reply_bytes(plan: &ResponsePlan, pending: ReplyChoice) -> &[u8] {
 #[cfg(test)]
 mod tests {
     use super::{
-        ACCEPT_PER_TURN, Reactor, ServeError, ShutdownSignals, TOKEN_LISTENER, TOKEN_SIGNAL,
-        TurnOutcome, TurnWait, connection_slot, connection_token,
+        ACCEPT_PER_TURN, Reactor, ServeError, ShutdownSignals, SlotIndex, TOKEN_LISTENER,
+        TOKEN_SIGNAL, TurnOutcome, TurnWait, connection_slot, connection_token,
     };
     use crate::http::ResponsePlan;
     use crate::log::policy::TICK_INTERVAL;
@@ -934,6 +930,10 @@ mod tests {
     const DRIVE_DEADLINE: Duration = Duration::from_secs(2);
     const DRIVE_SLACK_TURNS: usize = 64;
     const TURN_WAIT: Duration = Duration::from_millis(20);
+
+    fn slot_index(offset: usize) -> SlotIndex {
+        SlotIndex::from_offset(offset).unwrap()
+    }
 
     struct Harness {
         reactor: Reactor,
@@ -1125,14 +1125,15 @@ mod tests {
     fn tokens_name_the_listener_the_signal_and_the_slots() {
         assert_eq!(TOKEN_LISTENER, 0);
         assert_eq!(TOKEN_SIGNAL, 1);
-        assert_eq!(connection_token(0), Token(2));
-        assert_eq!(connection_token(7), Token(9));
-        assert_eq!(connection_token(63), Token(65));
-        assert_eq!(connection_slot(Token(9)), Some(7));
-        assert_eq!(connection_slot(Token(65)), Some(63));
+        assert_eq!(connection_token(slot_index(0)), Token(2));
+        assert_eq!(connection_token(slot_index(7)), Token(9));
+        assert_eq!(connection_token(slot_index(63)), Token(65));
+        assert_eq!(connection_slot(Token(9)), Some(slot_index(7)));
+        assert_eq!(connection_slot(Token(65)), Some(slot_index(63)));
         assert_eq!(connection_slot(Token(66)), None);
         assert_eq!(connection_slot(Token(0)), None);
         assert_eq!(connection_slot(Token(1)), None);
+        assert!(SlotIndex::from_offset(MAX_CONNECTIONS).is_none());
     }
 
     #[test]
@@ -1204,7 +1205,7 @@ mod tests {
         let mut client = harness.connect();
         client.write_all(b"GET / HTT").unwrap();
         harness.drive_until(|harness| {
-            harness.reactor.slots.head_room(0) == Some(HEAD_BYTES - b"GET / HTT".len())
+            harness.reactor.slots.head_room(slot_index(0)) == Some(HEAD_BYTES - b"GET / HTT".len())
         });
         client.write_all(b"P/1.1\r\n\r\n").unwrap();
         harness.drive_until(|harness| {

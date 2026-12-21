@@ -38,6 +38,42 @@ pub(crate) enum WriteProgress {
     Finished,
 }
 
+/// The index of one slot in the fixed connection table.
+///
+/// The index names its slot only until that slot is released: the next
+/// [`Slots::acquire`] reuses the lowest free slot, so an index held across a
+/// release can name a fresh occupant. [`Slots::take_expired`] is the one sweep
+/// that cannot meet that hazard, because it yields an owned stream rather than
+/// an index.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct SlotIndex(usize);
+
+impl SlotIndex {
+    /// The slot index at raw table `offset`, if it lies inside the fixed table.
+    ///
+    /// This controlled constructor is for token translation and tests; the table
+    /// itself hands indices out through [`Slots::acquire`], and every slot-table
+    /// and reactor method takes [`SlotIndex`] rather than a raw offset.
+    #[must_use]
+    pub(crate) const fn from_offset(offset: usize) -> Option<Self> {
+        if offset < MAX_CONNECTIONS {
+            Some(Self(offset))
+        } else {
+            None
+        }
+    }
+
+    /// The raw table offset for slot-array indexing.
+    ///
+    /// This accessor keeps the conversion explicit at the few table-lookup and
+    /// visit-array sites that require an offset; all slot API parameters take
+    /// [`SlotIndex`] itself.
+    #[must_use]
+    pub(crate) const fn get(self) -> usize {
+        self.0
+    }
+}
+
 /// The phase of one occupied slot.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum ConnectionPhase {
@@ -107,7 +143,7 @@ impl Slots {
     /// sweep that cannot meet that hazard, because it yields an owned stream
     /// rather than an index.
     #[must_use]
-    pub(crate) fn acquire(&mut self, stream: TcpStream, now: Instant) -> Option<usize> {
+    pub(crate) fn acquire(&mut self, stream: TcpStream, now: Instant) -> Option<SlotIndex> {
         let index = self.entries.iter().position(Option::is_none)?;
         self.entries[index] = Some(Occupant {
             stream,
@@ -118,14 +154,14 @@ impl Slots {
             },
         });
         self.len += 1;
-        Some(index)
+        Some(SlotIndex(index))
     }
 
     /// Drops the stream of `index` and frees its slot.
     ///
     /// A vacant or out-of-range index changes nothing.
-    pub(crate) fn release(&mut self, index: usize) {
-        let Some(entry) = self.entries.get_mut(index) else {
+    pub(crate) fn release(&mut self, index: SlotIndex) {
+        let Some(entry) = self.entries.get_mut(index.get()) else {
             return;
         };
         if entry.take().is_some() {
@@ -138,16 +174,16 @@ impl Slots {
     ///
     /// Returns `None` for a vacant or out-of-range index.
     #[must_use]
-    pub(crate) fn stream_mut(&mut self, index: usize) -> Option<&mut TcpStream> {
-        Some(&mut self.entries.get_mut(index)?.as_mut()?.stream)
+    pub(crate) fn stream_mut(&mut self, index: SlotIndex) -> Option<&mut TcpStream> {
+        Some(&mut self.entries.get_mut(index.get())?.as_mut()?.stream)
     }
 
     /// The head bytes the reading slot `index` can still buffer.
     ///
     /// Returns `None` when `index` is not a reading slot.
     #[must_use]
-    pub(crate) fn head_room(&self, index: usize) -> Option<usize> {
-        match &self.entries.get(index)?.as_ref()?.connection {
+    pub(crate) fn head_room(&self, index: SlotIndex) -> Option<usize> {
+        match &self.entries.get(index.get())?.as_ref()?.connection {
             Connection::Reading { len, .. } => Some(HEAD_BYTES.saturating_sub(*len)),
             Connection::Writing { .. } => None,
         }
@@ -157,8 +193,8 @@ impl Slots {
     ///
     /// Returns `None` when `index` is not a writing slot.
     #[must_use]
-    pub(crate) fn cursor(&self, index: usize) -> Option<usize> {
-        match &self.entries.get(index)?.as_ref()?.connection {
+    pub(crate) fn cursor(&self, index: SlotIndex) -> Option<usize> {
+        match &self.entries.get(index.get())?.as_ref()?.connection {
             Connection::Writing { cursor, .. } => Some(*cursor),
             Connection::Reading { .. } => None,
         }
@@ -181,8 +217,8 @@ impl Slots {
     /// Copies at most the remaining head capacity and never grows past
     /// [`super::HEAD_BYTES`]. Returns `None` when `index` is not a reading slot.
     #[must_use]
-    pub(crate) fn read_into(&mut self, index: usize, bytes: &[u8]) -> Option<ParseOutcome> {
-        let occupant = self.entries.get_mut(index)?.as_mut()?;
+    pub(crate) fn read_into(&mut self, index: SlotIndex, bytes: &[u8]) -> Option<ParseOutcome> {
+        let occupant = self.entries.get_mut(index.get())?.as_mut()?;
         let Connection::Reading { head, len } = &mut occupant.connection else {
             return None;
         };
@@ -200,11 +236,15 @@ impl Slots {
     #[must_use]
     pub(crate) fn begin_write(
         &mut self,
-        index: usize,
+        index: SlotIndex,
         pending: ReplyChoice,
         total_len: usize,
     ) -> bool {
-        let Some(occupant) = self.entries.get_mut(index).and_then(|entry| entry.as_mut()) else {
+        let Some(occupant) = self
+            .entries
+            .get_mut(index.get())
+            .and_then(|entry| entry.as_mut())
+        else {
             return false;
         };
         if !matches!(occupant.connection, Connection::Reading { .. }) {
@@ -227,10 +267,10 @@ impl Slots {
     #[must_use]
     pub(crate) fn advance_written(
         &mut self,
-        index: usize,
+        index: SlotIndex,
         written: usize,
     ) -> Option<WriteProgress> {
-        let occupant = self.entries.get_mut(index)?.as_mut()?;
+        let occupant = self.entries.get_mut(index.get())?.as_mut()?;
         let Connection::Writing {
             cursor, reply_len, ..
         } = &mut occupant.connection
@@ -250,8 +290,8 @@ impl Slots {
     ///
     /// Returns `None` when `index` is not a writing slot.
     #[must_use]
-    pub(crate) fn pending(&self, index: usize) -> Option<ReplyChoice> {
-        match &self.entries.get(index)?.as_ref()?.connection {
+    pub(crate) fn pending(&self, index: SlotIndex) -> Option<ReplyChoice> {
+        match &self.entries.get(index.get())?.as_ref()?.connection {
             Connection::Writing { pending, .. } => Some(*pending),
             Connection::Reading { .. } => None,
         }
@@ -261,8 +301,8 @@ impl Slots {
     ///
     /// Returns `None` for a vacant or out-of-range index.
     #[must_use]
-    pub(crate) fn phase(&self, index: usize) -> Option<ConnectionPhase> {
-        Some(match &self.entries.get(index)?.as_ref()?.connection {
+    pub(crate) fn phase(&self, index: SlotIndex) -> Option<ConnectionPhase> {
+        Some(match &self.entries.get(index.get())?.as_ref()?.connection {
             Connection::Reading { .. } => ConnectionPhase::Reading,
             Connection::Writing { .. } => ConnectionPhase::Writing,
         })
@@ -307,7 +347,7 @@ impl Slots {
 
 #[cfg(test)]
 mod tests {
-    use super::{ConnectionPhase, ReplyChoice, Slots, WriteProgress};
+    use super::{ConnectionPhase, ReplyChoice, SlotIndex, Slots, WriteProgress};
     use crate::http::{MalformedKind, Method, ParseOutcome, RequestTarget};
     use crate::serve::{CONNECTION_DEADLINE, HEAD_BYTES, MAX_CONNECTIONS};
     use mio::net::TcpStream;
@@ -342,16 +382,20 @@ mod tests {
         head
     }
 
+    fn slot_index(offset: usize) -> SlotIndex {
+        SlotIndex::from_offset(offset).unwrap()
+    }
+
     #[test]
     fn acquire_claims_the_lowest_free_slot() {
         let fixture = Fixture::new();
         let mut slots = Slots::new();
         let now = Instant::now();
         let (stream, _peer) = fixture.stream();
-        assert_eq!(slots.acquire(stream, now), Some(0));
+        assert_eq!(slots.acquire(stream, now), Some(slot_index(0)));
         assert_eq!(slots.len(), 1);
         assert!(!slots.is_empty());
-        assert_eq!(slots.phase(0), Some(ConnectionPhase::Reading));
+        assert_eq!(slots.phase(slot_index(0)), Some(ConnectionPhase::Reading));
     }
 
     #[test]
@@ -363,7 +407,7 @@ mod tests {
         for expected in 0..MAX_CONNECTIONS {
             let (stream, peer) = fixture.stream();
             peers.push(peer);
-            assert_eq!(slots.acquire(stream, now), Some(expected));
+            assert_eq!(slots.acquire(stream, now), Some(slot_index(expected)));
         }
         assert_eq!(slots.len(), MAX_CONNECTIONS);
         let (stream, peer) = fixture.stream();
@@ -381,7 +425,7 @@ mod tests {
         let first_index = slots.acquire(first, now).unwrap();
         let (second, _second_peer) = fixture.stream();
         let second_index = slots.acquire(second, now).unwrap();
-        assert_eq!((first_index, second_index), (0, 1));
+        assert_eq!((first_index, second_index), (slot_index(0), slot_index(1)));
         slots.release(first_index);
         assert_eq!(slots.len(), 1);
         assert_eq!(slots.phase(first_index), None);
@@ -409,7 +453,7 @@ mod tests {
         let fixture = Fixture::new();
         let mut slots = Slots::new();
         let now = Instant::now();
-        assert!(slots.stream_mut(0).is_none());
+        assert!(slots.stream_mut(slot_index(0)).is_none());
         let (stream, _peer) = fixture.stream();
         let index = slots.acquire(stream, now).unwrap();
         assert!(slots.stream_mut(index).is_some());
@@ -491,7 +535,7 @@ mod tests {
         let mut slots = Slots::new();
         let accepted = Instant::now();
         let (stream, _peer) = fixture.stream();
-        assert_eq!(slots.acquire(stream, accepted), Some(0));
+        assert_eq!(slots.acquire(stream, accepted), Some(slot_index(0)));
         assert_eq!(
             slots.take_expired(accepted + CONNECTION_DEADLINE).count(),
             0
@@ -527,8 +571,8 @@ mod tests {
         let fixture = Fixture::new();
         let mut slots = Slots::new();
         let accepted = Instant::now();
-        assert_eq!(slots.head_room(0), None);
-        assert_eq!(slots.cursor(0), None);
+        assert_eq!(slots.head_room(slot_index(0)), None);
+        assert_eq!(slots.cursor(slot_index(0)), None);
         assert_eq!(slots.earliest_deadline(), None);
         let (stream, _peer) = fixture.stream();
         let index = slots.acquire(stream, accepted).unwrap();
@@ -585,11 +629,12 @@ mod tests {
     #[test]
     fn vacant_slot_rejects_every_operation() {
         let mut slots = Slots::new();
-        assert_eq!(slots.read_into(0, b"GET / HTTP/1.1\r\n\r\n"), None);
-        assert_eq!(slots.advance_written(0, 1), None);
-        assert_eq!(slots.pending(0), None);
-        assert_eq!(slots.phase(0), None);
-        assert!(!slots.begin_write(0, ReplyChoice::TooLarge, 1));
+        let index = slot_index(0);
+        assert_eq!(slots.read_into(index, b"GET / HTTP/1.1\r\n\r\n"), None);
+        assert_eq!(slots.advance_written(index, 1), None);
+        assert_eq!(slots.pending(index), None);
+        assert_eq!(slots.phase(index), None);
+        assert!(!slots.begin_write(index, ReplyChoice::TooLarge, 1));
         assert_eq!(slots.len(), 0);
         assert!(slots.is_empty());
     }
