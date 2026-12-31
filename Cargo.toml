@@ -167,4 +167,4 @@ wildcard_enum_match_arm = "deny"
 [dependencies]
 libc = "=0.2.191"
 mio = { version = "=1.2.5", default-features = false, features = ["net", "os-poll", "os-ext"] }
-signal-hook = { version = "=0.4.6", default-features = false }
+signal-hook = { version = "=0.4.7", default-features = false }
