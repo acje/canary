@@ -1,6 +1,6 @@
 # The toolchain is pinned twice: the tag names 1.100 and the digest fixes the
 # exact index, so a moved tag cannot change the builder.
-FROM docker.io/library/rust:1.100-bookworm@sha256:1b9dc70890ec494e466c87f5ad41ad544bfb30ea6acc99a3e068c47a4ae3f23e AS build
+FROM docker.io/library/rust:1.101-bookworm@sha256:2c873f08f668851095c2df73442a1a3097ba696d5a3ad46b05b52b69cf6b2e19 AS build
 
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
